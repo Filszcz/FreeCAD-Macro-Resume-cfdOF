@@ -1,0 +1,154 @@
+# -*- coding: utf-8 -*-
+
+__Name__ = 'Restart'
+__Comment__ = 'Change the control dict and possibly delete the last timestep'
+__Author__ = 'Filip'
+__Version__ = '0.1'
+__Date__ = '20-03-2026'
+__License__ = ''
+
+import os, stat
+import xml.etree.ElementTree as ET
+import FreeCAD
+import FreeCADGui
+import shutil
+import re
+
+try:
+    from PySide2.QtWidgets import QMessageBox
+except ImportError:
+    try:
+        from PySide.QtGui import QMessageBox
+    except ImportError:
+        from PySide6.QtWidgets import QMessageBox
+
+def get_user_bool() -> bool:
+    # Ask the user using Qt
+    reply = QMessageBox.question(
+        None,
+        "Confirmation",
+        "Do you want to delete the last time step (this can sometimes help)?",
+        QMessageBox.No | QMessageBox.Yes,
+        QMessageBox.No
+    )
+
+    delete_last_timestep = (reply == QMessageBox.Yes)
+
+    return delete_last_timestep
+
+
+
+def get_current_path() -> str:
+    current_path = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.dirname(current_path)
+    # get the path of the user.cfg file
+    file_name = "user.cfg" 
+    file_path = os.path.join(path, file_name)
+    # find DefaultOutputPath and extract it
+    return file_path
+
+def check_file(file_path) -> bool:
+
+    if os.path.exists(file_path):
+        print("File exists!")
+        return True
+    else:
+        print("File not found:", file_path)
+        return False
+
+def delete_largest_timestep(parent_dir):
+    if not os.path.exists(parent_dir):
+        return
+    time_dirs = []
+    for d in os.listdir(parent_dir):
+        full_path = os.path.join(parent_dir, d)
+        if os.path.isdir(full_path):
+            try:
+                val = float(d)
+                time_dirs.append((val, full_path))
+            except ValueError:
+                pass
+    if time_dirs:
+        time_dirs.sort(key=lambda x: x[0])
+        largest = time_dirs[-1]
+        # Do not delete the 0 timestep implicitly
+        if largest[0] != 0:
+            print(f"Deleting largest timestep folder: {largest[1]}")
+            shutil.rmtree(largest[1], ignore_errors=True)
+
+def edit_controlDict_file(file_path, delete_last_timestep) -> None:
+    
+    with open(file_path, "r") as file:
+        # Parse the XML content
+        text = file.read()
+        
+    try:
+        root = ET.fromstring(text)
+        # Find the FCText element with Name="DefaultOutputPath"
+        default_output_path_element = root.find(".//FCText[@Name='DefaultOutputPath']")
+    except ET.ParseError:
+        print("Error: config file is not a valid XML.")
+        return
+
+    # Get the text content of the element
+    if default_output_path_element is not None and default_output_path_element.text:
+        default_output_path = str(default_output_path_element.text)
+        print(f"DefaultOutputPath: {default_output_path}")
+    else:
+        print("DefaultOutputPath not found or empty in the config. Write the case using cfdof. Aborting!")
+        return
+
+    if getattr(FreeCAD, 'ActiveDocument', None) is not None:
+        document_name = FreeCAD.ActiveDocument.Name
+    else:
+        print("Error: No active FreeCAD document. Cannot determine case folder.")
+        return
+
+    default_output_path = os.path.join(default_output_path, document_name, "case")
+        
+    if not os.path.exists(default_output_path):
+        print(f"Error: The directory {default_output_path} does not exist.")
+        return
+
+    if delete_last_timestep:
+        # Check if using MPI (processor* folders exist)
+        processor_dirs = [d for d in os.listdir(default_output_path) if d.startswith("processor") and os.path.isdir(os.path.join(default_output_path, d))]
+        
+        if processor_dirs:
+            print("MPI processor directories detected. Deleting largest timestep from each.")
+            for pdir in processor_dirs:
+                proc_path = os.path.join(default_output_path, pdir)
+                delete_largest_timestep(proc_path)
+        else:
+            print("No MPI detected. Deleting largest timestep from case directory.")
+            delete_largest_timestep(default_output_path)
+
+    # Change inside system/controlDict
+    controlDict_path = os.path.join(default_output_path, "system", "controlDict")
+    if not os.path.exists(controlDict_path):
+        print(f"Error: controlDict does not exist at {controlDict_path}")
+        return
+        
+    with open(controlDict_path, "r") as f:
+        content = f.read()
+        
+    new_content = re.sub(r"startFrom\s+startTime;", "startFrom       latestTime;", content)
+    
+    if new_content != content:
+        with open(controlDict_path, "w") as f:
+            f.write(new_content)
+        print(f"Updated startFrom to latestTime in {controlDict_path}")
+    else:
+        print(f"No changes made to {controlDict_path} (already set or pattern not found).")
+
+
+def main():
+    path = get_current_path()
+    if not check_file(path):
+        return
+    delete_last_timestep = get_user_bool()
+    edit_controlDict_file(path, delete_last_timestep)
+    print("Done!")
+
+if __name__=="__main__":
+    main()
